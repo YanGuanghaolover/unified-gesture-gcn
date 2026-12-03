@@ -6,6 +6,25 @@
 
 ---
 
+## 2026-12-03
+
+### 2026-12-03 19:59 | `refactor`: 「未识别」出口复用标签集自带 idle 类，消除与 `recognizer.labels` 的不一致
+- **idle 标签解析**（[src/gesture_gcn/inference/recognizer.py](src/gesture_gcn/inference/recognizer.py)）：新增 `self._unknown_label`，优先取标签集中属于 `IDLE_LABELS` 的项，取不到才回退到模块级 `UNKNOWN_LABEL`。此前一律硬编码 `static_idle`，而 [src/gesture_gcn/data/synthetic.py](src/gesture_gcn/data/synthetic.py) 的 `GESTURE_LABELS` 只有 6 类、不含 idle，导致 Web 端输出的标签落在 `recognizer.labels` 之外，下游任何「label ∈ labels」的假设都会失效。现在标签集自带 idle 类时直接复用，保证 `pred.label in recognizer.labels` 恒成立。
+- **OOD 自排除**（同文件）：`_is_ood_result()` 追加两条短路——非静态标签集直接返回 `False`，且 top-1 本身是 idle 标签时返回 `False`，避免把兜底目标再判成 OOD 而重复改写。
+- **常量归位**（[src/gesture_gcn/inference/recognizer.py](src/gesture_gcn/inference/recognizer.py)、[src/gesture_gcn/inference/events.py](src/gesture_gcn/inference/events.py)）：`IDLE_LABELS` 由 `events.py` 下沉到 `recognizer.py`，`events.py` 改为 `from ... import IDLE_LABELS, PredictionResult`。原有依赖方向是 events → recognizer，若 recognizer 反向 import events 会构成循环导入（实测 `ImportError: cannot import name 'PredictionResult' from partially initialized module`），下沉后依赖方向保持不变。
+- **中文显示名**（[src/gesture_gcn/inference/actions.py](src/gesture_gcn/inference/actions.py)）：`GESTURE_ZH_NAMES` 补 `"static_idle": "无动作"`。此前语义动作层用 `.get(source_gesture, source_gesture)` 兜底不会报错，但会把原始英文标签透出给前端。
+- **回归验证**：`tests/test_inference_and_web.py` 的 `test_single_point_geometry_and_ood_fallback()` 追加第 6 组断言（标签集自带 idle 时复用该标签、`predict` 结果仍落在 `labels` 内、idle 胜出不会被判为 OOD）；`pytest -q` 22 项通过，`scripts/single_point_acceptance_probe.py` 单指 50/50、剪刀手 30/30、握拳 30/30、OK 30/30 全部保持。
+
+### 2026-12-03 19:51 | `fix`: 单指姿态不再误判为握拳/剪刀手，新增单指几何检测与「未识别」出口（issue #7）
+- **单指几何检测**（[src/gesture_gcn/inference/recognizer.py](src/gesture_gcn/inference/recognizer.py)）：新增 `_finger_geometry()` 统一计算 `r_idx`/`r_mid`/`r_ring`/`r_pinky`（指尖到腕距离比）、`tip_gap`（食中指尖间距，单位掌长）与 `angle_deg`（食中两指方向夹角）；由 `_is_single_point_pose()` 按 `r_idx >= 1.45`、其余三指 `<= 1.30`、`tip_gap >= 1.00`、`angle_deg >= 35°` 判定单指候选。
+- **命中单指候选后的压制**：权重循环内新增分支，`static_fist` ×0.05、`static_peace` ×0.05、`static_ok_pinch` ×0.10；强平移/缩放场景下不生效，避免削弱真实动态手势。
+- **「未识别」出口**：新增模块级 `UNKNOWN_LABEL = "static_idle"`；`_single_point_fallback()` 在标签集尚无单指类时把单指候选整窗降级，`_is_ood_result()` 对静态类做 OOD 兜底（最高概率 < 0.60 且与次高差 < 0.15），二者在 `predict_batch` 中合并为 `unknown` 传入 `_format_result()`，最终输出 `static_idle`。该标签属于 `events.IDLE_LABELS`，天然不触发任何控制事件，动态类完全不受影响。
+- **修剪刀手判据**：`is_peace_pose` 追加 `tip_gap >= 0.80` 掌长、食中夹角 ∈ [25°, 75°] 且非单指候选，两指粘连或仅单指伸出时不再判剪刀手。
+- **修握拳判据**：`is_fist_pose` 追加 `r_idx <= 1.30`（四指全部收拢），避免仅靠后三指收拢即判拳。
+- **阈值可调**：9 个阈值（`single_point_min_index_ratio`、`single_point_max_other_ratio`、`single_point_min_tip_gap`、`single_point_min_angle_deg`、`peace_min_tip_gap`、`peace_angle_deg`、`fist_max_index_ratio`、`ood_max_confidence`、`ood_min_margin`）全部提升为 `GestureRecognizer.__init__` 关键字参数，默认值即 issue #7 的 P0 标定值。
+- **单元测试**（[tests/test_inference_and_web.py](tests/test_inference_and_web.py)）：新增 `test_single_point_geometry_and_ood_fallback()`，覆盖单指几何判定、单指压制对照、`static_idle` 出口、两指并拢 vs 分开、中指半伸、OOD 阈值与「动态类不走静态兜底」等边界；原剪刀手回归用例的中指指尖由 `(0.52, 0.32)` 调整为 `(0.69, 0.32)`（原姿态两指尖仅 0.206 掌长、夹角 13.1°，正属本次明令不再判剪刀手的粘连退化姿态）。全量 `pytest -q` 22 项通过。
+- **验收探针**（[scripts/single_point_acceptance_probe.py](scripts/single_point_acceptance_probe.py)，新增）：随机化合成 21 点姿态（尺度 0.16~0.27、旋转 ±18°、随机平移、高斯噪声、24 帧），实测单指 50/50 不再判握拳/剪刀手（50/50 均被降级为 `static_idle`）、剪刀手 30/30、握拳 30/30、OK 捏合 30/30 全部正确。
+
 ## 2026-12-02
 
 ### 2026-12-02 16:53 | `fix`: 美化 Web Studio「小学科学互动实验室」入口按钮样式

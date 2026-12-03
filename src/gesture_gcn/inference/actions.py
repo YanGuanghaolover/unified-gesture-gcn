@@ -14,6 +14,7 @@ from typing import Any
 
 # Canonical gesture label -> concise Chinese display name
 GESTURE_ZH_NAMES: dict[str, str] = {
+    "static_idle": "无动作",
     "static_open_palm": "张开手掌",
     "static_fist": "握拳",
     "static_ok_pinch": "OK 捏合",

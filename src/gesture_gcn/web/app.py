@@ -102,6 +102,9 @@ class _AppState:
             num_joints=self.spec.num_joints,
         )
         self.recognizer = self._load_or_bootstrap_recognizer()
+        # Keep the reported device in sync with the recognizer that actually serves
+        # inference (P0-5 latency-based selection may swap a CUDA model for a CPU one).
+        self.device = self.recognizer.device
         self.infer_lock = threading.Lock()
         self.train_lock = threading.Lock()
         self.train_progress: dict[str, Any] = {
@@ -137,7 +140,12 @@ class _AppState:
 
     def _load_or_bootstrap_recognizer(self) -> GestureRecognizer:
         if self.checkpoint_path.exists():
-            recognizer, _ = GestureRecognizer.from_checkpoint(self.checkpoint_path, self.device)
+            # P0-5: when device selection is "auto", let measured latency decide.
+            recognizer, _ = GestureRecognizer.from_checkpoint(
+                self.checkpoint_path,
+                self.device,
+                pick_device_by_latency=self.cfg.device == "auto",
+            )
             return recognizer
 
         # Bootstrap a ready-to-run checkpoint using the synthetic static+dynamic benchmark
@@ -161,6 +169,30 @@ class _AppState:
             labels=list(GESTURE_LABELS),
             device=self.device,
         )
+        if self.cfg.device == "auto" and self.train_device.type == "cuda":
+            import copy
+
+            from gesture_gcn.engine.trainer import median_forward_ms
+
+            # P0-5: serve B=1 real-time inference on the fastest device measured
+            # through the compiled forward (CUDA can lose to CPU at batch=1).
+            seq_len = self.cfg.data.seq_len
+            cpu_rec = GestureRecognizer(
+                model=copy.deepcopy(model),
+                preprocessor=preprocessor,
+                labels=list(GESTURE_LABELS),
+                device=torch.device("cpu"),
+            )
+            cpu_rec.compile_for_inference(seq_len)
+            recognizer.compile_for_inference(seq_len)
+            x0 = torch.zeros(1, in_channels, seq_len, spec.num_joints)
+            dr0 = torch.zeros(1, 3, spec.num_joints)
+            cpu_ms = median_forward_ms(cpu_rec._forward, x0, dr0)
+            train_ms = median_forward_ms(
+                recognizer._forward, x0.to(self.train_device), dr0.to(self.train_device)
+            )
+            if cpu_ms < train_ms:
+                recognizer = cpu_rec
         recognizer.compile_for_inference(self.cfg.data.seq_len)
         recognizer.save_checkpoint(self.checkpoint_path, self.cfg.data)
         return recognizer

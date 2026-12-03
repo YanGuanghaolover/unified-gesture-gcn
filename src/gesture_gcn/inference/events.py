@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import WebSocket
 from pydantic import BaseModel, Field
 
-from gesture_gcn.inference.recognizer import PredictionResult
+from gesture_gcn.inference.recognizer import IDLE_LABELS, PredictionResult
 
 # Canonical gesture catalog (internal label -> Chinese display metadata)
 PRESET_GESTURES: list[dict[str, str]] = [
@@ -29,8 +29,6 @@ PRESET_GESTURES: list[dict[str, str]] = [
     {"id": "static_idle", "zh": "无动作", "kind": "static"},
 ]
 
-IDLE_LABELS: frozenset[str] = frozenset({"static_idle", "idle", "none", "无动作"})
-
 OPPOSITE_GESTURES: dict[str, str] = {
     "dynamic_swipe_right": "dynamic_swipe_left",
     "dynamic_swipe_left": "dynamic_swipe_right",
@@ -46,7 +44,9 @@ class ControlConfig(BaseModel):
 
     enabled: bool = True
     confidence_threshold: float = Field(default=0.72, ge=0.30, le=0.99)
-    hold_frames: int = Field(default=3, ge=1, le=20)
+    # Dynamic swipes are short and transient: accept a lower bar than static poses (P0-6)
+    dynamic_confidence_threshold: float = Field(default=0.65, ge=0.30, le=0.99)
+    hold_frames: int = Field(default=4, ge=1, le=20)
     cooldown_sec: float = Field(default=0.55, ge=0.1, le=5.0)
     opposite_cooldown_sec: float = Field(default=1.25, ge=0.1, le=5.0)
     require_left_lock: bool = False
@@ -415,7 +415,12 @@ class GestureEventEngine:
             tr.still_frames = 0
 
         # Ignore idle/background poses and release any latched static gesture
-        if pred.label in IDLE_LABELS or pred.confidence < self.config.confidence_threshold:
+        # P0-6: dynamic swipes use a lower acceptance bar than static poses
+        is_dynamic_pred = pred.is_dynamic or pred.label.startswith("dynamic_")
+        eff_threshold = self.config.confidence_threshold
+        if is_dynamic_pred:
+            eff_threshold = min(eff_threshold, self.config.dynamic_confidence_threshold)
+        if pred.label in IDLE_LABELS or pred.confidence < eff_threshold:
             tr.streak_label = ""
             tr.streak_count = 0
             if pred.label in IDLE_LABELS:

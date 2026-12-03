@@ -151,3 +151,38 @@ def benchmark_inference(
         torch.mps.synchronize()
     elapsed_ms = (time.perf_counter() - start) * 1000.0 / runs
     return elapsed_ms
+
+
+@torch.no_grad()
+def median_forward_ms(
+    forward,
+    x: torch.Tensor,
+    dr: torch.Tensor,
+    warmup: int = 5,
+    runs: int = 20,
+) -> float:
+    """Median per-call forward latency (ms), synchronized around each call.
+
+    The forward argument should be the exact serving path (e.g. the TorchScript
+    runner the recognizer actually uses), so the measurement reflects real-time
+    B=1 behavior when choosing between CPU and CUDA for interactive inference.
+    """
+
+    def _sync() -> None:
+        if x.device.type == "cuda":
+            torch.cuda.synchronize()
+        elif x.device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+
+    with torch.inference_mode():
+        for _ in range(warmup):
+            _ = forward(x, dr)
+        samples: list[float] = []
+        for _ in range(runs):
+            _sync()
+            t0 = time.perf_counter()
+            _ = forward(x, dr)
+            _sync()
+            samples.append((time.perf_counter() - t0) * 1000.0)
+    samples.sort()
+    return samples[len(samples) // 2]

@@ -11,7 +11,7 @@ from gesture_gcn.config import DataConfig, ModelConfig
 from gesture_gcn.data.skeleton import get_skeleton_spec
 from gesture_gcn.data.transforms import SkeletonPreprocessor
 from gesture_gcn.inference.buffer import SlidingWindowBuffer
-from gesture_gcn.inference.events import ControlConfig, GestureEventEngine
+from gesture_gcn.inference.events import IDLE_LABELS, ControlConfig, GestureEventEngine
 from gesture_gcn.inference.recognizer import GestureRecognizer, PredictionResult
 from gesture_gcn.models.network import UnifiedGestureGCN
 from gesture_gcn.web.app import create_app
@@ -382,7 +382,9 @@ def test_static_finger_prior_and_fist_palm_x2_combo() -> None:
 
     # 3b. True peace: index+middle extended (r ~ 1.85), ring+pinky curled (r ~ 0.75) -> must prefer peace over open_palm
     seq_peace = make_pose((0.52, 0.56), (0.48, 0.33), (0.50, 0.55))
-    seq_peace[0, :, 12], seq_peace[1, :, 12] = 0.52, 0.32  # middle extended
+    # issue-07 P0: a genuine peace sign needs the two extended fingers clearly separated
+    # (>= 0.8 palm gap, 25-75 deg). Glued fingers are no longer accepted as peace.
+    seq_peace[0, :, 12], seq_peace[1, :, 12] = 0.69, 0.32  # middle extended + splayed
     p_peace = rec._apply_kinematic_prior(seq_peace, uniform, 0.02)
     assert p_peace[3] > p_peace[1] * 8.0
     assert p_peace[3] > p_peace[0] * 8.0
@@ -450,6 +452,156 @@ def test_static_finger_prior_and_fist_palm_x2_combo() -> None:
     assert pc_cfg["mappings"]["combo_two_hand_zoom_in"]["action"] == "zoom_in"
     assert pc_cfg["mappings"]["combo_two_hand_zoom_out"]["action"] == "zoom_out"
     assert pc_cfg["zoom_steps"] == 1
+
+
+def test_single_point_geometry_and_ood_fallback() -> None:
+    """issue-07 P0: a lone extended index finger must not read as fist / peace / OK."""
+    spec = get_skeleton_spec("mediapipe_21")
+    pre = SkeletonPreprocessor(spec, use_bone_fusion=True, use_velocity=True)
+    labels = ["static_fist", "static_open_palm", "static_ok_pinch", "static_peace"]
+    model = UnifiedGestureGCN(
+        cfg=ModelConfig(num_classes=len(labels), channels=[32, 32], num_groups=4),
+        spec=spec,
+        in_channels=9,
+    )
+    rec = GestureRecognizer(model, pre, labels, torch.device("cpu"))
+    uniform = torch.full((len(labels),), 1.0 / len(labels))
+
+    def make_pose(
+        idx_tip: tuple[float, float],
+        mid_tip: tuple[float, float],
+        other_tip: tuple[float, float],
+        thumb: tuple[float, float] = (0.52, 0.56),
+    ) -> torch.Tensor:
+        seq = torch.zeros(3, 24, 21)
+        seq[0, :, 0], seq[1, :, 0] = 0.5, 0.7  # wrist
+        seq[0, :, 9], seq[1, :, 9] = 0.5, 0.5  # middle MCP -> palm_scale = 0.2
+        seq[0, :, 5], seq[1, :, 5] = 0.42, 0.5  # index MCP
+        seq[0, :, 17], seq[1, :, 17] = 0.58, 0.5  # pinky MCP
+        seq[0, :, 4], seq[1, :, 4] = thumb
+        seq[0, :, 8], seq[1, :, 8] = idx_tip
+        seq[0, :, 12], seq[1, :, 12] = mid_tip
+        for tip in (16, 20):
+            seq[0, :, tip], seq[1, :, tip] = other_tip
+        return seq
+
+    # 1. Single extended index (r_idx ~ 1.85), middle/ring/pinky curled (r ~ 0.70)
+    seq_point = make_pose((0.50, 0.33), (0.50, 0.56), (0.50, 0.56))
+    geo = rec._finger_geometry(seq_point)
+    assert geo["r_idx"] > 1.45
+    assert max(geo["r_mid"], geo["r_ring"], geo["r_pinky"]) <= 1.30
+    assert geo["tip_gap"] >= 1.00
+    assert geo["angle_deg"] >= 35.0
+    assert rec._is_single_point_pose(geo) is True
+
+    p_point = rec._apply_kinematic_prior(seq_point, uniform, 0.02)
+    # Control experiment: disable the single-point gate and compare the same window.
+    rec_off = GestureRecognizer(
+        UnifiedGestureGCN(
+            cfg=ModelConfig(num_classes=len(labels), channels=[32, 32], num_groups=4),
+            spec=spec,
+            in_channels=9,
+        ),
+        pre,
+        labels,
+        torch.device("cpu"),
+        single_point_min_index_ratio=99.0,
+    )
+    p_off = rec_off._apply_kinematic_prior(seq_point, uniform, 0.02)
+    assert p_point[0] < p_off[0] * 0.5  # static_fist suppressed (x0.05 on top of pose prior)
+    assert p_point[3] < p_off[3] * 0.5  # static_peace suppressed (x0.05)
+    # (normalisation partly offsets the relative drop, so compare the absolute probability)
+    assert p_point[2] < p_off[2]  # static_ok_pinch suppressed (x0.10)
+
+    # End-to-end: with no pointing class in the taxonomy the whole window is "no action",
+    # which the event engine treats as IDLE and therefore never triggers a control event.
+    assert rec.predict(seq_point).label == "static_idle"
+    assert "static_idle" in IDLE_LABELS
+
+    # 2. Two fingers glued together is NOT a peace sign (tip gap ~ 0.21 palm)
+    seq_glued = make_pose((0.48, 0.33), (0.52, 0.32), (0.50, 0.55))
+    assert rec._finger_geometry(seq_glued)["tip_gap"] < 0.80
+    p_glued = rec._apply_kinematic_prior(seq_glued, uniform, 0.02)
+    # ... so peace is damped instead of boosted: it must stay below the uniform prior,
+    # while a genuinely splayed V sign clears it comfortably.
+    seq_v = make_pose((0.48, 0.33), (0.69, 0.32), (0.50, 0.55))
+    p_v = rec._apply_kinematic_prior(seq_v, uniform, 0.02)
+    assert p_glued[3] < 0.25 < p_v[3]
+
+    # 3. Half-extended middle finger is NOT a single-point pose
+    seq_half = make_pose((0.50, 0.33), (0.50, 0.42), (0.50, 0.56))
+    assert rec._finger_geometry(seq_half)["r_mid"] > 1.30
+    assert rec._is_single_point_pose(rec._finger_geometry(seq_half)) is False
+
+    # 4. Without a pointing class in the taxonomy the window degrades to "no action"
+    assert rec._single_point_fallback(seq_point) is True
+    assert rec._single_point_fallback(seq_glued) is False
+    rec_point = GestureRecognizer(
+        UnifiedGestureGCN(
+            cfg=ModelConfig(num_classes=len(labels), channels=[32, 32], num_groups=4),
+            spec=spec,
+            in_channels=9,
+        ),
+        pre,
+        labels + ["static_point"],
+        torch.device("cpu"),
+    )
+    assert rec_point._single_point_fallback(seq_point) is False
+
+    # 5. OOD gate: flat, low-confidence softmax -> unknown; a confident one is kept
+    flat = torch.full((len(labels),), 0.25)
+    assert rec._is_unknown_pose(flat) is True
+    confident = torch.tensor([0.70, 0.10, 0.10, 0.10])
+    assert rec._is_unknown_pose(confident) is False
+    # ... and the OOD fallback never overrides a dynamic gesture
+    dyn_labels = ["static_fist", "static_open_palm", "dynamic_push", "dynamic_pull"]
+    rec_dyn = GestureRecognizer(
+        UnifiedGestureGCN(
+            cfg=ModelConfig(num_classes=len(dyn_labels), channels=[32, 32], num_groups=4),
+            spec=spec,
+            in_channels=9,
+        ),
+        pre,
+        dyn_labels,
+        torch.device("cpu"),
+    )
+    # low confidence *and* a dynamic winner: the OOD gate must leave it alone
+    ambiguous_dyn = torch.tensor([0.10, 0.10, 0.40, 0.40])
+    assert rec_dyn._is_unknown_pose(ambiguous_dyn) is True
+    assert rec_dyn._is_ood_result(ambiguous_dyn) is False
+    # Taxonomies without static_* labels keep their original behaviour entirely
+    rec_plain = GestureRecognizer(
+        UnifiedGestureGCN(
+            cfg=ModelConfig(num_classes=4, channels=[32, 32], num_groups=4),
+            spec=spec,
+            in_channels=9,
+        ),
+        pre,
+        ["open", "fist", "swipe", "grab"],
+        torch.device("cpu"),
+    )
+    assert rec_plain._is_unknown_pose(torch.full((4,), 0.25)) is False
+    assert rec_plain._single_point_fallback(seq_point) is True  # still detected, just not remapped
+
+    # 6. A taxonomy that already owns an idle class reuses it, so "pred.label in labels" keeps
+    #    holding for every downstream consumer (web UI, action layer, third-party clients).
+    idle_labels = ["static_idle", "static_fist", "static_open_palm"]
+    rec_idle = GestureRecognizer(
+        UnifiedGestureGCN(
+            cfg=ModelConfig(num_classes=len(idle_labels), channels=[32, 32], num_groups=4),
+            spec=spec,
+            in_channels=9,
+        ),
+        pre,
+        idle_labels,
+        torch.device("cpu"),
+    )
+    assert rec_idle._unknown_label == "static_idle"
+    assert rec_idle.predict(seq_point).label in rec_idle.labels
+    # ... and an idle winner is never itself reported as OOD (it is the fallback target)
+    flat3 = torch.full((len(idle_labels),), 1.0 / len(idle_labels))
+    assert rec_idle._is_unknown_pose(flat3) is True
+    assert rec_idle._is_ood_result(flat3) is False
 
 
 def test_two_hand_continuous_step_zoom_and_clutch() -> None:
@@ -760,5 +912,3 @@ def test_semantic_actions_api_and_science_lab(tmp_path: Path) -> None:
         assert pushed["action"] == "adjust"
         assert pushed["params"] == {"delta": 1}
         assert pushed["source_gesture"] == "dynamic_swipe_up"
-
-
