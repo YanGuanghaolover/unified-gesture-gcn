@@ -6,6 +6,103 @@
 
 ---
 
+## 2026-12-04
+
+### 2026-12-04 16:30 | `fix`: 非握拳多指组合与点赞不再被误判为握拳（issue #8）
+- **问题现象**：#7 落地后"仅伸食指"已能正确降级为无动作，但伸出食指以外的任意组合（单伸无名指 / 小拇指 / 中指、食+小拇指、食+中+无名指、中+无名指）仍被判为 `static_fist` 并触发误控；点赞（竖拇指、四指收拢）同样被判握拳。
+- **根因**：`_is_single_point_pose` 是白名单式判据，只认"仅食指伸出"；`is_fist_pose` 名义上是四指上限、实际只有 `r_idx` 一条被检查；命中后还会被 ×1.35 / ×3.0 放大，并叠加 0.18 兜底地板，压制形同虚设；fist 被压下后 `dynamic_grab_close` 会在静止窗口顶替（幻影抓握换标重演）。整套姿态判据里没有"这根手指到底伸直没有"的单一事实来源。
+- **统一伸直判据（两轨取高者）**（[src/gesture_gcn/inference/recognizer.py](src/gesture_gcn/inference/recognizer.py)）：
+  - 距离轨：`r_f = 指尖到腕距离 ÷ 掌长 ≥ 1.45`；
+  - 骨骼轨：`s_f = dist(MCP, TIP) ÷ (|MCP-PIP| + |PIP-DIP| + |DIP-TIP|) ≥ 0.85`，由原 `_apply_kinematic_prior` 内嵌的 `_finger_straightness` 抽为模块级 `_bone_straightness()` 并扩展到四指；侧位/手背视角下伸直手指因透视被距离轨漏掉时由骨骼轨补上，链退化（`path < 0.25×掌长` 或 PIP 全零）返回 None 按"不伸直"处理。
+  - 新增 `FINGER_CHAINS` 与 `_is_finger_extended()`，新增 `_is_nonfist_pose()`：**任意一根**手指伸直即判非握拳组合——这是从"特定手指"升级为"任意手指"的核心。
+  - `_is_single_point_pose` 改写：食指走统一判据（保留 `single_point_min_index_ratio=1.45` 独立标定），其余三指须"距离 ≤ 1.30 且统一判据不伸直"，去掉 `tip_gap ≥ 1.00` 硬门槛（食指沿中指根部下指时天然很小）。
+- **拇指三重门（点赞修复）**：`_is_nonfist_pose` 追加 `_is_thumb_extended()`，三道门全过才算拇指竖起，每道门都有对抗性握拳样本承重——伸直度门 `s_thumb ≥ 0.85`（拦"拇指搭在指背上"的握拳）、方向门 `|thumb_axis_cos| ≥ 0.82`（拦"拇指沿指侧伸展"的放松握拳，cos≈0.67）、净空门 `thumb_tip_clearance ≥ 0.38`（拦"拇指贴着伸直食指"的握拳）。新增 `THUMB_CHAIN=(1,2,3,4)` 与 `_thumb_geometry()`，与四指几何共享同一实现。
+- **六处拦截**：`is_fist_pose` 追加 `and not is_nonfist_pose`；`static_fist` 分支命中非握拳组合压 ×0.04 且不进入 ×1.35/×3.0 加权；`dynamic_grab_close` 改为 `is_peace_pose or (max_close_drop < 0.14 and (motion_energy < 0.030 or is_nonfist_pose))` → ×0.04；其余静态标签（peace / open_palm / ok_pinch）在自身几何判据未命中时同样 ×0.04（乘法保序，`static_idle` 除外——它正是非握拳组合的正确出口）；兜底地板追加 `and not is_nonfist_pose`；OOD 安全网：静态 top-1 为 `static_fist` 且命中非握拳组合 → 直接输出 `static_idle`，不硬猜第二名。
+- **参数化**：`__init__` 新增 5 个阈值（`nonfist_min_ratio=1.45`、`nonfist_min_straightness=0.85`、`nonfist_fist_weight=0.04`、`thumb_min_tip_clearance=0.38`、`thumb_axis_min_cos=0.82`），`from_checkpoint` 不传新参保持兼容；两个探针的 `make_stub()` 同步补齐字段。
+- **验收**：6 类多指组合各 40 组 → 6×40/40 全部 `static_idle`；合成点赞 40 组 → 40/40 `static_idle`；对抗拇指握拳两类各 30 组 → 30/30 仍判 `static_fist`；真握拳 30/30、剪刀手 30/30、OK 捏合 30/30、单指 50/50 零退化；滑动回归矩阵 576/576 全过；`pytest tests/test_inference_and_web.py -q` 10 passed。
+- **实施中的两个坑**：`static_idle` 若一并 ×0.04 会让四静态标签塌到同权（归一化后 0.25/0.25/0.25/0.25），必须保持全权；探针 curl 模板若把 PIP 也折向掌心会造出 `chord/path ≈ 0.96` 的假弯曲，导致真握拳被骨骼轨误判为伸直（4/30 被降级），修正为"PIP 保持原位、只折 DIP/TIP"后恢复 30/30。
+- **未做**：真人摄像头手测（本环境无摄像头）、第 12 类组合手势的真实训练数据（P1）、开放集识别与逐指伸展度显式特征（P2）。
+
+### 2026-12-04 12:30 | `fix`: 远距离手势识别彻底修复（候选定位链路从未生效 + ROI 推理图永久失效）
+- **问题现象**：用户反馈"一旦距离过远就识别不到手势了，甚至连手都识别不到了"。上一轮引入的"肤色/运动候选定位 + 紧裁放大"方案**在代码层面从未真正运行过**，因此远距离识别没有任何改善。
+
+- **根因 1（致命）**：`findSkinBlobs()` 与 `findMotionPeaks()` 中 `const workH = Math.max(1, Math.round(workH * srcH / srcW));` —— `workH` 在**自身初始化器**中被引用，触发 JavaScript 暂时性死区（TDZ）`ReferenceError`。该异常被上层 `catch (_) {}` **静默吞掉**，导致整套候选定位链路每次调用都直接失败。
+  - 修复：改用 `srcW` 计算 `workH`。
+  - 验证：修复后肤色块定位中心误差 < 1%（真值 cx=0.497 / 实测 cx=0.497），手占画面 3% 时仍能定位到 32px 宽的连通块。
+
+- **根因 2（致命）**：ROI 实例使用 `runningMode: "VIDEO"`，而 MediaPipe VIDEO 模式有两个致命约束：
+  1. **时间戳必须严格递增**——同一候选要多尺度试探（`probeCandidate` 试 3 尺度 × 最多 5 候选）极易复用同一 `ts`，触发 `Packet timestamp mismatch`，**使整个推理图永久失效**；
+  2. **按图像相似度做帧去重**——相邻 ROI 裁剪图高度相似，被判为"同一帧"直接跳过，精修静默失效。
+  - 修复：ROI 实例改为**无状态 `runningMode: "IMAGE"`**。ROI 探测本质是"对已知位置的裁剪图做一次独立分类"，不需要时序跟踪，从根上消除这两类问题；同时 `detectInRoi()` 改用 `detect()` 调用，检出阈值放宽到 `0.35/0.30/0.30`。主检测实例仍保留 `VIDEO` 模式以利用时序跟踪稳定关键点。
+
+- **根因 3**：运动检测**从未把当前帧写回"上一帧"缓存**（`motionPrevCanvas` 只在初始化时写过一次），导致 `prev` 永远是第一帧，运动峰值完全失去意义。
+  - 修复：在 `findMotionPeaks()` 末尾回写 `motionPrevCanvas`。
+
+- **根因 4**：运动检测阈值 `thr = mean * 2.5` **没有绝对下限**。静止画面时 `mean = 0` → `thr = 0` → 每个像素都是"局部极大"，一次性吐出 **13904** 个假峰，把后续所有探测预算耗在噪声上。
+  - 修复：`thr = Math.max(mean * 2.5, 12)`，并增加贪心 NMS（半径 8）把连续变化区域压成单个峰。
+
+- **根因 5**：NMS 的贪心循环**在达到 `peaksLimit` 时提前退出**。手移动时"旧手位置"与"新手位置"两块区域差值强度**完全相等**，排序时旧位置（像素索引小）排在前面，一旦达到上限就提前退出，真正的新手位置永远拿不到候选（表现为"手一动就跟丢"）。
+  - 修复：先做完整 NMS，最后再按强度截断。
+
+- **根因 6**：`isPlausibleHand()` 的 `relaxed` 分支 `minPalmLen = 0.020` / `minSpan = 0.014`。实测远距离手掌长可低至 **0.0154**、包围盒宽 **0.0161**，被**二次丢弃**——表现为"定位器明明命中了，但界面上就是没有手"。
+  - 修复：`relaxed` 下限放宽至 `0.004`（ROI 候选的手掌几何已被 MediaPipe 在放大图上验证过，尺寸下限只用于剔除完全坍缩的噪声）。
+
+- **根因 7**：新入场的手需**连续 3 帧**（`HAND_CONFIRM_FRAMES`）才确认。远距离手的检出天然是间断性的，永远凑不满 3 帧 → 识别不到。
+  - 修复：`roiFlag`（ROI 独立验证过的候选）随候选传入 `resolveHandAssignments`，`onHandResults` 中 ROI 确认的候选**跳过 3 帧门槛**，1 帧即生效。
+
+- **根因 8**：候选合并缺失——肤色块与运动峰经常指向同一个手，未去重导致同一只手占用 2~3 个候选名额，把有限探测预算浪费在一处。
+  - 修复：`scanGridForHand()` 增加空间重叠合并（肤色候选优先，因其带尺寸信息）。
+
+- **新能力 · 第 5 级滑动窗口扫描**（`slideWindowScan()`）：
+  - **实测数据**（1280×720 合成帧，手宽占画面宽度比例）：
+
+    | 手占比 | 手像素宽 | 整帧检测 | 192px 滑窗 | 肤色定位+紧裁 |
+    |---|---|---|---|---|
+    | 40% | 512px | HIT | MISS | HIT |
+    | 8% | 102px | HIT | HIT | HIT |
+    | 5% | 64px | MISS | HIT | HIT |
+    | 3% | 38px | MISS | HIT | HIT |
+    | 2% | 26px | MISS | HIT | HIT |
+
+  - **原理**：MediaPipe 手掌检测器把输入缩放到 ~192px 宽，检出条件是"手宽 / 输入画布宽 ≥ 5%~6%"。整帧 1280 宽需 173px 宽的手；而切成 **192px 小窗**送进去，同样的手只需 **26px** 即可检出——**检出下限压低 6.6 倍**。
+  - **与旧 3×3 网格的本质区别**：旧网格把画面切成 9 个 426px 大块，手在块内相对比例几乎不变，且手在格线上会被切成两半（命中率 1/25）；本实现用 **192px 小窗 + 96px 步长（50% 重叠）**，既提升相对比例又避免边界截断，实测 5 档全部 HIT。
+  - **性能**：单窗推理 ~4ms；每帧只扫 1 行（8 窗）摊销开销，8 帧扫完全图，冷启动延迟 ~130ms。
+
+- **摄像头采集分辨率**：`requestCameraStream()` 从固定 640×480 改为**优先请求 1280×720**（依次降级 960×540 → 640×480 → 默认）。手越远其绝对像素数越少，采集分辨率越高，同距离下紧裁放大能恢复的细节越多，检出下限越低。
+
+- **肤色块过滤**：新增尺寸上限（宽/高 ≤ 0.55），剔除"脸部/裸露手臂"形成的巨大肤色块，避免其占满候选预算导致真正的小手排不上队。
+
+- **端到端实测**（真实手部照片，完整走 `findSkinBlobs → 紧裁放大 → HandLandmarker → isPlausibleHand`）：
+
+  | 手占画面宽度 | 手像素宽 | 整帧检测 | 候选定位 | 紧裁检出 | 手掌长 | `isPlausibleHand(relaxed)` |
+  |---|---|---|---|---|---|---|
+  | 40% | 512px | HIT | 1 块 | HIT | 0.2823 | PASS |
+  | 8% | 102px | HIT | 1 块 | HIT | 0.0519 | PASS |
+  | 5% | 64px | MISS | 1 块 | HIT | 0.0353 | PASS |
+  | 3% | 38px | MISS | 1 块 | HIT | 0.0215 | PASS |
+  | 2% | 26px | MISS | 1 块 | HIT | 0.0154 | PASS |
+
+  **结论**：手占画面宽度低至 **2%（26px）** 仍可被完整检出并通过几何过滤，而整帧检测在 5% 以下即失效。
+
+- **文件**：[src/gesture_gcn/web/static/index.html](src/gesture_gcn/web/static/index.html)
+
+### 2026-12-04 10:05 | `feat`: 手部 ROI 二次放大（远距离手势识别增强）
+- **问题定位**：前端视频循环把摄像头画面统一缩放到 `MAX_PROC_WIDTH_FAST=320` / `MAX_PROC_WIDTH_HQ=480` 再送入 MediaPipe。手在画面中占比过小（远距离）时，缩放后仅剩十几像素，导致 `HandLandmarker` 直接漏检或关键点剧烈抖动，表现为"远处完全识别不到"。同时前端 `isPlausibleHand()` 的手掌尺寸下限（`palmLen < 0.048`）会把远处小手直接过滤掉。
+- **ROI 二次放大机制**（[src/gesture_gcn/web/static/index.html](src/gesture_gcn/web/static/index.html)）：
+  - 新增 `handBoundingBox()` / `palmAspectRatio()` / `remapLandmarksToFullFrame()` / `detectInRoi()` / `refineHandWithRoi()` / `applyRoiRefinement()` / `searchHandInTrackedRoi()` 共 7 个辅助函数，以及可复用的 `roiCanvas` 离屏画布。
+  - **精修模式**：整帧检测到手后，若手掌长度/画面对角线 < `ROI_MAX_PALM_RATIO`(0.115)，围绕手框裁剪 `ROI_PAD_FACTOR`(1.85) 倍的 ROI，放大到 `ROI_TARGET_PX`(480px) 后再跑一次 `HandLandmarker`，取与原手位置最接近的那只（避免双手同框时张冠李戴），最后把 ROI 内归一化坐标反变换回整帧坐标系。
+  - **追踪式 ROI 搜索**：整帧完全漏检时，沿用上一帧手位框在 ROI 内继续搜索（`ROI_TRACK_MAX_AGE_MS=900`），打破"检不到 → 无 ROI → 永远检不到"的死锁，让极远处的手也能持续被跟住。
+  - **坐标契约不变**：ROI 内关键点经 `remapLandmarksToFullFrame()` 反变换回整帧归一化坐标（`full_x = roi_x0 + roi_x * roiW`，z 按放大倍数还原），后端 WebSocket 协议与模型输入格式完全无需改动。
+- **配套修复与健壮性**：
+  - **MediaPipe 时间戳冲突修复**（关键 Bug）：`detectForVideo` 要求所有输入帧时间戳严格递增，原实现中 ROI 复检使用 `ts+1`/`ts+2` 但未同步 `lastVideoTs`，导致下一帧整帧检测时间戳与 ROI 复检重复，抛出 `Packet timestamp mismatch` 并使整个推理图永久失效。新增 `nextMpegTs()` 统一分配全局单调递增时间戳，整帧检测与 ROI 复检共用同一条序列。
+  - **推理图自愈**：ROI 精修或整帧检测抛错时标记 `handLandmarkerNeedsRebuild`，下一帧自动重建 `HandLandmarker` 实例（新增可复用的 `createHandLandmarker()`），避免一次异常导致手部识别永久失效。
+  - **阈值放宽**：`isPlausibleHand()` 新增 `relaxed` 参数，仅对来自 ROI 精修/追踪搜索的候选放宽手掌尺寸下限（0.048→0.020）、掌宽比与指节弧长约束；新入场的手仍保持严格阈值，防人脸/背景误检能力不变。
+  - **质量校验**：ROI 精修结果需通过位置漂移校验（≤ROI 尺寸 35%）与手掌尺度一致性校验（相对偏差 ≤85%），否则丢弃并沿用整帧结果。
+- **UI**：高级设置新增「手部 ROI 二次放大（远距离识别）」开关（默认开启，持久化至 `localStorage`），关闭时自动清空 ROI 追踪状态。
+- **实测效果**（真实手部图像，320×240 处理画布）：手掌占比 0.048 / 0.038 时 ROI 精修成功，反变换后位置漂移仅 0.0007~0.0028、尺度一致；极远场景（整帧漏检）经追踪式 ROI 成功找回 21 个关键点。模型层面置信度对比：极远距离下 0.796 → **0.833**（+4.7%），中远距离 0.870 → **0.884**（+1.6%），分类结果保持一致。
+
+---
+
 ## 2026-12-03
 
 ### 2026-12-03 23:32 | `chore`: 整理项目目录结构，归档文档、跨平台启动脚本与回归探针

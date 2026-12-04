@@ -1,9 +1,10 @@
-"""Synthetic acceptance probe for issue-07 (single finger vs fist / peace).
+"""Synthetic acceptance probe for issue-07/08 (single finger, combos, thumbs-up vs fist).
 
-Builds randomised 21-joint hand poses for four scenarios - pointing index
-finger, V sign, fist and OK pinch - feeds them through
+Builds randomised 21-joint hand poses - pointing index finger, V sign, fist,
+OK pinch, non-fist finger combinations, thumbs-up and its adversarial
+thumb-alongside fist - feeds them through
 `GestureRecognizer._apply_kinematic_prior`, and reports how often the rule
-layer still mislabels a pointing hand as fist / peace.
+layer still mislabels a non-fist hand as fist.
 
 Also replays the end-to-end "unknown" decision (single-point fallback + OOD
 gate) that `predict_batch` applies on top of the smoothed distribution.
@@ -78,6 +79,38 @@ SCENARIOS: dict[str, dict[str, object]] = {
         "index": (0.20, 1.60), "middle": "open", "ring": "open", "pinky": "open",
         "thumb_tip": (0.18, 1.55),
     },
+    # Non-fist combinations (the main complaint of this fix): any single or mixed
+    # extended-finger configuration must never win as fist / grab / fist-floor.
+    "ring_only": {
+        "index": "curl", "middle": "curl", "ring": "open", "pinky": "curl",
+    },
+    "pinky_only": {
+        "index": "curl", "middle": "curl", "ring": "curl", "pinky": "open",
+    },
+    "middle_only": {
+        "index": "curl", "middle": "open", "ring": "curl", "pinky": "curl",
+    },
+    "index_pinky": {
+        "index": "open", "middle": "curl", "ring": "curl", "pinky": "open",
+    },
+    "index_middle_ring": {
+        "index": "open", "middle": "open", "ring": "open", "pinky": "curl",
+    },
+    "middle_ring": {
+        "index": "curl", "middle": "open", "ring": "open", "pinky": "curl",
+    },
+    # Thumbs-up (点赞) and its adversarial fist variant: the raised-thumb track
+    # of issue-08. A thumbs-up curls all four fingers but raises the thumb
+    # straight along the palm axis; the alongside variant keeps the thumb
+    # straight and axis-aligned but glued to the finger mass (clearance gate).
+    "thumbs_up": {
+        "index": "curl", "middle": "curl", "ring": "curl", "pinky": "curl",
+        "thumb_tip": (0.46, 1.46),
+    },
+    "fist_thumb_alongside": {
+        "index": "curl", "middle": "curl", "ring": "curl", "pinky": "curl",
+        "thumb_tip": (0.20, 1.15),
+    },
 }
 
 
@@ -85,15 +118,19 @@ def _pose(spec: dict[str, object]) -> dict[int, tuple[float, float]]:
     pts = dict(BASE)
     for finger, joints in FINGERS.items():
         want = spec.get(finger, "curl")
-        mcp = joints[0]
+        mcp, pip = joints[0], joints[1]
         anchor = BASE[mcp]
         if want == "open":
             continue
         target = CURLED_TIP[finger] if want == "curl" else want
-        for frac, joint in zip((0.45, 0.75, 1.0), joints[1:]):
+        # Real fingers curl at the DIP/TIP joints while the PIP stays near the
+        # MCP row; folding PIP itself turns the whole chain into a straight
+        # collapsed segment (chord/path ~ 1.0), which no real fist looks like.
+        pts[pip] = BASE[pip]
+        for frac, joint in zip((0.30, 1.0), joints[2:]):
             pts[joint] = (
-                anchor[0] + (target[0] - anchor[0]) * frac,
-                anchor[1] + (target[1] - anchor[1]) * frac,
+                BASE[pip][0] + (target[0] - BASE[pip][0]) * frac,
+                BASE[pip][1] + (target[1] - BASE[pip][1]) * frac,
             )
     thumb_tip = spec.get("thumb_tip")
     if thumb_tip is not None:
@@ -155,6 +192,11 @@ def make_stub() -> GestureRecognizer:
     rec.single_point_max_other_ratio = 1.30
     rec.single_point_min_tip_gap = 1.00
     rec.single_point_min_angle_deg = 35.0
+    rec.nonfist_min_ratio = 1.45
+    rec.nonfist_min_straightness = 0.85
+    rec.nonfist_fist_weight = 0.04
+    rec.thumb_min_tip_clearance = 0.38
+    rec.thumb_axis_min_cos = 0.82
     rec.peace_min_tip_gap = 0.80
     rec.peace_angle_deg = (25.0, 75.0)
     rec.fist_max_index_ratio = 1.30
@@ -173,8 +215,23 @@ def main() -> int:
         "peace": "static_peace",
         "fist": "static_fist",
         "ok_pinch": "static_ok_pinch",
+        # Non-fist combos: the window must degrade to unknown/static_idle -- anything
+        # else (fist in particular) is a failure of this fix.
+        "ring_only": UNKNOWN_LABEL,
+        "pinky_only": UNKNOWN_LABEL,
+        "middle_only": UNKNOWN_LABEL,
+        "index_pinky": UNKNOWN_LABEL,
+        "index_middle_ring": UNKNOWN_LABEL,
+        "middle_ring": UNKNOWN_LABEL,
+        "thumbs_up": UNKNOWN_LABEL,
+        "fist_thumb_alongside": "static_fist",
     }
-    counts = {"single_point": 50, "peace": 30, "fist": 30, "ok_pinch": 30}
+    counts = {
+        "single_point": 50, "peace": 30, "fist": 30, "ok_pinch": 30,
+        "ring_only": 40, "pinky_only": 40, "middle_only": 40,
+        "index_pinky": 40, "index_middle_ring": 40, "middle_ring": 40,
+        "thumbs_up": 40, "fist_thumb_alongside": 30,
+    }
 
     failures: list[str] = []
     for name, n in counts.items():
@@ -203,9 +260,9 @@ def main() -> int:
             want = truth[name]
             if want is None:
                 ok = winner not in ("static_fist", "static_peace")
-                idle += int(final == UNKNOWN_LABEL)
             else:
                 ok = winner == want
+            idle += int(final == UNKNOWN_LABEL)
             hit += int(ok)
             if not ok:
                 failures.append(f"FAIL {name}#{k}: got={winner} ({float(out.max()):.3f})")
@@ -214,6 +271,8 @@ def main() -> int:
         extra = ""
         if name == "single_point":
             extra = f" | suppressed-to-idle {idle}/{n} ({100.0 * idle / n:.0f}%)"
+        elif want == UNKNOWN_LABEL:
+            extra = f" | final-idle {idle}/{n} ({100.0 * idle / n:.0f}%)"
         print(
             f"{name:12s} {hit}/{n} ({rate:5.1f}%){extra} | winners="
             f"{dict(sorted(winner_hist.items(), key=lambda kv: -kv[1]))}"

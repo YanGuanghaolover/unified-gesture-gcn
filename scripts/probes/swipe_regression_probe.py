@@ -149,6 +149,12 @@ def make_stub() -> GestureRecognizer:
     rec.single_point_max_other_ratio = 1.30
     rec.single_point_min_tip_gap = 1.00
     rec.single_point_min_angle_deg = 35.0
+    rec.nonfist_min_ratio = 1.45
+    rec.nonfist_min_straightness = 0.85
+    rec.nonfist_fist_weight = 0.04
+    # issue-08 thumbs-up track (closed thumbs here never pass these gates).
+    rec.thumb_min_tip_clearance = 0.38
+    rec.thumb_axis_min_cos = 0.82
     rec.peace_min_tip_gap = 0.80
     rec.peace_angle_deg = (25.0, 75.0)
     rec.fist_max_index_ratio = 1.30

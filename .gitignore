@@ -21,6 +21,8 @@ build/
 /checkpoints/*
 !/checkpoints/unified_gesture_gcn.pt
 /data/
+.web_*.log
+*.log
 
 # Downloaded MediaPipe static assets (fetched via scripts/download_assets.py)
 src/gesture_gcn/web/static/mediapipe/
